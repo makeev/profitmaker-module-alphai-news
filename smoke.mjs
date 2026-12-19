@@ -84,6 +84,10 @@ test('built module follows its group, refreshes on demand and drops stale reques
     assert.match(el.querySelector('[role=alert]').textContent, /2 min.*previous brief/);
     await select('BTC/USDC');
     assert.doesNotMatch(el.textContent, /ETH/);
+    await select(undefined);
+    await act(() => sleep(340));
+    assert.match(el.textContent, /Select a trading pair/);
+    assert.equal(requests.length, 3, 'clearing a pending selection cancels its request');
   } finally {
     await act(async () => root.unmount());
     window.close();

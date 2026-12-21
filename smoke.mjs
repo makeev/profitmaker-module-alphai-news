@@ -51,10 +51,8 @@ function mount(t, initial) {
       },
     },
     fetch(path, init) {
-      assert.deepEqual(Object.keys(init), ['signal']);
-      assert.equal(init.signal, controller.signal);
       const pending = Promise.withResolvers();
-      requests.push({ path, signal: init.signal, ...pending });
+      requests.push({ path, init, signal: init?.signal, live: init?.signal?.aborted === false, ...pending });
       return pending.promise;
     },
   };
@@ -70,12 +68,19 @@ function mount(t, initial) {
     close();
     window.close();
     delete globalThis.document;
+    // Assertions inside fetch would be caught by the widget as a transport failure.
+    for (const request of requests) {
+      assert.equal(request.live, true, 'each request must start with a live signal');
+      assert.deepEqual(Object.keys(request.init), ['signal']);
+      assert.equal(request.signal.aborted, true, 'close or group change must abort every request');
+    }
   });
   return {
     el, requests, close,
     reopen() { dispose = open(); },
     select(symbol) { current = { symbol }; notify(); },
-    tick() { t.mock.timers.tick(300); },
+    update(patch) { current = { ...current, ...patch }; notify(); },
+    tick(ms = 300) { t.mock.timers.tick(ms); },
     button: () => el.querySelector('button'),
     alert: () => el.querySelector('[role=alert]')?.textContent,
     get unsubscribed() { return unsubscribed; },
@@ -106,6 +111,8 @@ test('missing group, unsupported quotes and cleared selection spend no quota', t
   view.tick();
   assert.match(view.el.textContent, /Select a trading pair/);
   assert.equal(view.requests.length, 0);
+  assert.equal(view.el.querySelector('section').hasAttribute('aria-busy'), false);
+  assert.equal(view.el.querySelector('section').hasAttribute('aria-label'), false);
 });
 
 test('#207: initial BTC is in flight, ETH wins even when BTC eventually succeeds', async t => {
@@ -126,6 +133,9 @@ test('#207: initial BTC is in flight, ETH wins even when BTC eventually succeeds
   assert.match(view.el.textContent, /ETH-USD headline/);
   assert.match(view.el.textContent, /12:15 UTC.*selection/);
   assert.equal(view.el.querySelector('a').href, 'https://example.org/article');
+  assert.equal(view.el.querySelector('a').target, '_blank');
+  assert.equal(view.el.querySelector('a').rel, 'noopener noreferrer');
+  assert.match(view.el.querySelector('small').textContent, /example\.org/);
   const before = view.el.innerHTML;
   first.resolve(Response.json(brief('BTC-USD')));
   await settle();
@@ -227,6 +237,7 @@ test('auth failures, missing server key, mismatched data and transport errors ar
     [new Response('private', { status: 403 }), /Profitmaker server connection/],
     [Response.json({ error: 'Set ALPHAI_API_KEY on the Profitmaker server.' }, { status: 503 }), /ALPHAI_API_KEY/],
     [Response.json(brief('ETH-USD')), /Unexpected/],
+    [Response.json({ ...brief('BTC-USD'), generatedAt: 'garbage' }), /Unexpected/],
     [new Response('invalid'), /Unexpected/],
   ]) {
     view.requests.at(-1).resolve(response);
@@ -239,5 +250,127 @@ test('auth failures, missing server key, mismatched data and transport errors ar
   await settle();
   assert.match(view.alert(), /Could not reach/);
   view.select(eth);
+  assert.equal(view.alert(), undefined);
+});
+
+test('waits the full 300 ms per ticker without deferring on metadata changes', t => {
+  const view = mount(t, btc);
+  view.tick(299);
+  assert.equal(view.requests.length, 0);
+  view.select(eth);
+  view.tick(200);
+  view.update({ color: 'green', name: 'Group two' });
+  view.select('ETH/USDC');
+  view.tick(99);
+  assert.equal(view.requests.length, 0);
+  view.tick(1);
+  assert.deepEqual(view.requests.map(r => r.path), ['/brief?symbol=ETH-USD']);
+});
+
+test('same ticker preserves completed content, its error and the working refresh button', async t => {
+  const view = mount(t, btc);
+  view.tick();
+  view.requests[0].resolve(Response.json(brief('BTC-USD')));
+  await settle();
+  const link = view.el.querySelector('a');
+  const html = view.el.innerHTML;
+  for (const patch of [
+    { name: 'Other' }, { color: 'red' }, { account: 'second' },
+    { exchange: 'other' }, { market: 'spot' }, { symbol: 'BTC/USDC' },
+  ]) {
+    view.update(patch);
+    assert.equal(view.el.innerHTML, html);
+    assert.equal(view.el.querySelector('a'), link);
+    view.tick();
+    assert.equal(view.requests.length, 1);
+  }
+  view.button().click();
+  assert.equal(view.requests[1].path, '/brief?symbol=BTC-USD&refresh=1');
+  view.requests[1].resolve(Response.json({ error: 'Limited.', retryAfter: 61 }, { status: 429 }));
+  await settle();
+  view.update({ account: null });
+  view.tick();
+  assert.match(view.alert(), /Retry in 2 min.*previous brief/);
+  assert.equal(view.el.querySelector('a'), link);
+  assert.equal(view.requests.length, 2);
+  view.select(eth);
+  assert.equal(view.alert(), undefined);
+  assert.equal(view.el.querySelector('a'), null);
+});
+
+test('rotated signals resume only interrupted work, retaining refresh mode and ignoring old data', async t => {
+  const view = mount(t, btc);
+  view.tick();
+  const initial = view.requests[0];
+  view.update({ name: 'Renamed' });
+  assert.equal(initial.signal.aborted, true);
+  view.update({ color: 'orange' });
+  view.tick();
+  assert.equal(view.requests.length, 2);
+  assert.equal(view.requests[1].path, '/brief?symbol=BTC-USD');
+  initial.reject(new Error('late'));
+  await settle();
+  assert.equal(view.alert(), undefined);
+  assert.equal(view.button().disabled, true);
+  view.requests[1].resolve(Response.json(brief('BTC-USD', 'original')));
+  await settle();
+  view.button().click();
+  const refresh = view.requests[2];
+  const body = Promise.withResolvers();
+  refresh.resolve({ ok: true, status: 200, json: () => body.promise });
+  await settle();
+  view.update({ exchange: 'second', symbol: 'BTCUSDC' });
+  assert.equal(refresh.signal.aborted, true);
+  assert.match(view.el.textContent, /original/);
+  view.tick();
+  const replacement = view.requests[3];
+  assert.equal(replacement.path, '/brief?symbol=BTC-USD&refresh=1');
+  replacement.resolve(Response.json(brief('BTC-USD', 'fresh')));
+  await settle();
+  body.resolve(brief('BTC-USD', 'late'));
+  await settle();
+  assert.equal(view.el.querySelector('a').textContent, 'fresh');
+  assert.doesNotMatch(view.el.textContent, /late|original/);
+  assert.equal(view.button().disabled, false);
+  view.button().click();
+  view.update({ name: 'Another' });
+  view.select(eth);
+  view.tick();
+  assert.equal(view.requests.length, 6);
+  assert.equal(view.requests[5].path, '/brief?symbol=ETH-USD');
+  assert.doesNotMatch(view.el.textContent, /fresh|BTC/);
+});
+
+test('unsafe links render as text even if the server failed to filter them', async t => {
+  const view = mount(t, btc);
+  const data = brief('BTC-USD');
+  data.stories = ['javascript:alert(1)', 'data:text/html,test', 'file:///test', '//example.org/x',
+    'https://name:pass@example.org/x', null, 'http://example.org/ok'].map((url, i) =>
+      ({ ...data.stories[0], id: String(i), title: 'Story ' + i, url }));
+  view.tick();
+  view.requests[0].resolve(Response.json(data));
+  await settle();
+  assert.equal(view.el.querySelectorAll('li span').length, 6);
+  assert.deepEqual([...view.el.querySelectorAll('a')].map(a => a.href), ['http://example.org/ok']);
+});
+
+test('a stalled request times out and its late answer cannot replace a retry', async t => {
+  const deadline = new AbortController();
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  const view = mount(t, btc);
+  view.tick();
+  assert.deepEqual(timeout.mock.calls[0].arguments, [15_000]);
+  deadline.abort();
+  timeout.mock.restore();
+  assert.equal(view.requests[0].signal.aborted, true);
+  assert.match(view.alert(), /timed out/);
+  assert.equal(view.button().disabled, false);
+  view.button().click();
+  view.requests[1].resolve(Response.json(brief('BTC-USD', 'new story')));
+  await settle();
+  view.requests[0].resolve(Response.json(brief('BTC-USD', 'expired story')));
+  await settle();
+  assert.match(view.el.textContent, /new story/);
+  assert.doesNotMatch(view.el.textContent, /expired/);
   assert.equal(view.alert(), undefined);
 });

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Brief, Story } from '../shared';
+import { publisherLink, type Brief, type Story } from '../shared';
 
 const briefSchema = z.object({
   generated_at: z.iso.datetime({ offset: true }),
@@ -18,16 +18,6 @@ const briefSchema = z.object({
 export class BriefError extends Error {
   constructor(public status: number, message: string, public retryAfter?: number) {
     super(message);
-  }
-}
-
-function publisherLink(raw: string): string | null {
-  try {
-    const url = new URL(raw);
-    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password
-      ? url.href : null;
-  } catch {
-    return null;
   }
 }
 

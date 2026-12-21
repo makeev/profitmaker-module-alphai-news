@@ -22,3 +22,13 @@ export function newsTicker(symbol: string): string | null {
   if (!pair || (pair[3] && pair[3] !== pair[2] && pair[3] !== pair[1])) return null;
   return pair[1] + '-USD';
 }
+
+export function publisherLink(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password
+      ? url.href : null;
+  } catch {
+    return null;
+  }
+}

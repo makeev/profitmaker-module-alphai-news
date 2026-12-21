@@ -1,5 +1,5 @@
 import type { WidgetContext } from '@profitmaker/module-sdk/v2';
-import { newsTicker, type Brief } from '../shared';
+import { newsTicker, publisherLink, type Brief } from '../shared';
 
 const dateFormat = new Intl.DateTimeFormat('en', {
   month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
@@ -28,9 +28,10 @@ function renderBrief(brief: Brief) {
   const list = element('ul');
   for (const story of brief.stories) {
     const item = element('li');
-    if (story.url && /^https?:\/\//i.test(story.url)) {
+    const url = story.url && publisherLink(story.url);
+    if (url) {
       const link = element('a', story.title);
-      link.href = story.url;
+      link.href = url;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
       item.append(link);
@@ -47,89 +48,134 @@ function renderBrief(brief: Brief) {
   return content;
 }
 
+// One feed per normalized ticker. The host rotates the group signal even on a rename.
+function mountFeed(root: HTMLElement, ctx: WidgetContext, ticker: string, groupSignal: AbortSignal) {
+  root.setAttribute('aria-label', ticker + ' news');
+  const header = element('header');
+  const button = element('button');
+  button.type = 'button';
+  header.append(element('strong', ticker), element('span', '24h'), button);
+  const alert = element('p');
+  alert.setAttribute('role', 'alert');
+  const feed = element('div');
+  root.append(header, feed);
+
+  function busy(value: boolean) {
+    root.setAttribute('aria-busy', String(value));
+    button.disabled = value;
+    button.textContent = value ? 'Loading…' : 'Refresh';
+    if (value) alert.remove();
+  }
+
+  function warn(message: string) {
+    alert.textContent = message + (feed.hasChildNodes() ? ' Showing the previous brief.' : '');
+    feed.before(alert);
+  }
+
+  type Mode = 'initial' | 'refresh';
+  let inFlight: Mode | undefined;
+
+  async function load(mode: Mode) {
+    const group = groupSignal;
+    if (group.aborted) return;
+    inFlight = mode;
+    busy(true);
+    const signal = AbortSignal.any([group, AbortSignal.timeout(15_000)]);
+    function finish() {
+      inFlight = undefined;
+      busy(false);
+    }
+    function onAbort() {
+      if (group.aborted) return;
+      warn('The news module timed out. Try again.');
+      finish();
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const params = new URLSearchParams({ symbol: ticker });
+      if (mode === 'refresh') params.set('refresh', '1');
+      const res = await ctx.fetch('/brief?' + params, { signal });
+      if (signal.aborted) return;
+      if (res.status === 401 || res.status === 403) {
+        warn('Check your Profitmaker server connection and token.');
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (signal.aborted) return;
+      if (!res.ok) {
+        // Cross-origin clients may not be allowed to read Retry-After.
+        const wait = Number(data?.retryAfter ?? res.headers.get('Retry-After'));
+        const retry = Number.isSafeInteger(wait) && wait > 0 ? ' Retry in ' + Math.ceil(wait / 60) + ' min.' : '';
+        warn((typeof data?.error === 'string' ? data.error : 'News unavailable.') + retry);
+      } else if (data?.ticker === ticker && Array.isArray(data.stories)) {
+        try {
+          feed.replaceChildren(renderBrief(data));
+        } catch {
+          warn('Unexpected server response.');
+        }
+      } else {
+        warn('Unexpected server response.');
+      }
+    } catch {
+      if (!signal.aborted) warn('Could not reach the news module. Check the Profitmaker server.');
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      if (!signal.aborted) finish();
+    }
+  }
+
+  busy(true);
+  button.onclick = () => void load('refresh');
+  const schedule = (mode: Mode) => setTimeout(() => void load(mode), 300);
+  let timer = schedule('initial');
+  return {
+    ticker,
+    follow(signal: AbortSignal) {
+      groupSignal = signal;
+      // Only a request already sent was cancelled. A pending timer will use the latest signal.
+      if (inFlight) {
+        timer = schedule(inFlight);
+        inFlight = undefined;
+      }
+    },
+    dispose() {
+      clearTimeout(timer);
+      button.onclick = null;
+    },
+  };
+}
+
 export function mountNews(el: HTMLElement, ctx: WidgetContext) {
   const root = element('section');
   root.className = 'pm-alphai';
   el.append(root);
 
-  // The host sends the initial snapshot synchronously and aborts each selection on change or close.
+  let feed: ReturnType<typeof mountFeed> | undefined;
   const unsubscribe = ctx.group.subscribe((group, signal) => {
     const symbol = group?.symbol;
     const ticker = symbol && newsTicker(symbol);
-    root.replaceChildren();
-    root.removeAttribute('aria-busy');
-    root.removeAttribute('aria-label');
-    if (!ticker) {
-      root.append(element('p', symbol
-        ? 'Choose a crypto pair quoted in USD, USDT or USDC.'
-        : 'Select a trading pair in this widget’s group.'));
+    if (feed && feed.ticker === ticker) {
+      feed.follow(signal);
       return;
     }
 
-    root.setAttribute('aria-label', ticker + ' news');
-    const header = element('header');
-    const button = element('button');
-    button.type = 'button';
-    header.append(element('strong', ticker), element('span', '24h'), button);
-    const alert = element('p');
-    alert.setAttribute('role', 'alert');
-    const feed = element('div');
-    root.append(header, feed);
-
-    function busy(value: boolean) {
-      root.setAttribute('aria-busy', String(value));
-      button.disabled = value;
-      button.textContent = value ? 'Loading…' : 'Refresh';
-      if (value) alert.remove();
+    feed?.dispose();
+    root.replaceChildren();
+    if (ticker) {
+      feed = mountFeed(root, ctx, ticker, signal);
+    } else {
+      feed = undefined;
+      root.removeAttribute('aria-busy');
+      root.removeAttribute('aria-label');
+      root.append(element('p', symbol
+        ? 'Choose a crypto pair quoted in USD, USDT or USDC.'
+        : 'Select a trading pair in this widget’s group.'));
     }
-
-    function warn(message: string) {
-      alert.textContent = message + (feed.hasChildNodes() ? ' Showing the previous brief.' : '');
-      feed.before(alert);
-    }
-
-    const load = async (refresh: boolean) => {
-      if (signal.aborted) return;
-      if (refresh) busy(true);
-      try {
-        const params = new URLSearchParams({ symbol: ticker });
-        if (refresh) params.set('refresh', '1');
-        const res = await ctx.fetch('/brief?' + params, { signal });
-        if (signal.aborted) return;
-        if (res.status === 401 || res.status === 403) {
-          warn('Check your Profitmaker server connection and token.');
-          return;
-        }
-        const data = await res.json().catch(() => null);
-        if (signal.aborted) return;
-        if (!res.ok) {
-          const wait = Number(res.headers.get('Retry-After'));
-          const retry = wait > 0 ? ' Retry in ' + Math.ceil(wait / 60) + ' min.' : '';
-          warn((typeof data?.error === 'string' ? data.error : 'News unavailable.') + retry);
-        } else if (data?.ticker === ticker && Array.isArray(data.stories)) {
-          feed.replaceChildren(renderBrief(data));
-        } else {
-          warn('Unexpected server response.');
-        }
-      } catch {
-        if (!signal.aborted) warn('Could not reach the news module. Check the Profitmaker server.');
-      } finally {
-        if (!signal.aborted) busy(false);
-      }
-    };
-
-    busy(true);
-    button.onclick = () => void load(true);
-    // Avoid spending quota on intermediate symbols while moving through a list.
-    const timer = setTimeout(() => void load(false), 300);
-    signal.addEventListener('abort', () => {
-      clearTimeout(timer);
-      button.onclick = null;
-    }, { once: true });
   });
 
   return () => {
     unsubscribe();
+    feed?.dispose();
     root.remove();
   };
 }

@@ -43,7 +43,7 @@ bun run dev
 
 4. Connect the web client to your server and sign in. Right-click the workspace, choose **Modules → AlphAI News** and assign it to the chart's group. If it is missing, check the Module Store for a loading error.
 
-The development path works on [3.48.0](https://github.com/suenot/profitmaker/commit/71cb111c3c03763080e81100f58864e6b582c995) with SDK 2.0.0 and [3.55.0](https://github.com/suenot/profitmaker/commit/76bdbec8f8743d53fc8a763a74680bbf7eea7fcd) with SDK 2.1.0. Tests used the module host and server routes with fixture sessions and news responses. The 3.48.0 server's npm installer still checks the older 1.0.0 API.
+The development path works on [3.48.0](https://github.com/suenot/profitmaker/commit/71cb111c3c03763080e81100f58864e6b582c995) with SDK 2.0.0 and [3.55.0](https://github.com/suenot/profitmaker/commit/76bdbec8f8743d53fc8a763a74680bbf7eea7fcd) with SDK 2.1.0. Tests used the module host and server routes with fixture sessions and news responses, including a web client on port 5173 and a server on port 3001. The 3.48.0 server's npm installer still checks the older 1.0.0 API.
 
 ## What leaves the terminal
 
@@ -59,9 +59,13 @@ News is about the base asset. USD, USDT and USDC pairs share one brief. Spot and
 
 ## Refresh and limits
 
-The group subscription sends the current selection on mount. After 300 ms with the same selection, the widget loads its brief. There is no background polling. Switching or clearing the instrument removes the old stories and errors immediately. Profitmaker aborts the browser request when the group changes or the widget closes. A shared server request can still finish and populate the cache.
+The widget loads the current ticker after 300 ms. Changing or clearing the news ticker removes old stories and errors immediately. Renaming a group, changing its color, account or exchange, or switching between equivalent pairs keeps the current brief and any pending timer. Profitmaker cancels in-flight requests on every group change. If the ticker stays the same, the widget retries only the interrupted request after 300 ms, preserving a manual refresh.
 
-The server keeps up to 100 briefs in memory and reuses a brief for 15 minutes. **Refresh** can fetch a new one after one minute. Concurrent requests for the same asset share one call. A 429 pauses upstream requests for the indicated wait. If a refresh fails, the same asset's previous brief stays visible with its timestamp and a warning.
+Closing the widget cancels its browser request. The browser also stops waiting after 15 seconds. The server allows 8 seconds for AlphAI. Concurrent requests for the same asset share one call, which can finish after a widget closes. There is no background polling.
+
+The server keeps up to 100 briefs in memory and reuses each for 15 minutes. **Refresh** can fetch a new one after one minute. If a refresh fails, the same asset's previous brief stays visible with its timestamp and a warning.
+
+Unknown assets and failed requests normally pause further attempts for that ticker for one minute, including **Refresh**. The server keeps up to 100 such pauses separately, with only the ticker, a safe error message, status and expiry. A 429 pauses upstream requests for the whole server key. For rate limits and service outages, a positive `Retry-After` in seconds overrides the default wait, capped at one day. The module returns the remaining seconds in both the response header and the JSON field `retryAfter` so the widget can show the wait across origins.
 
 The [free plan](https://alphai.io/terms) allows personal evaluation at 20 requests per minute and 100 per day. Changing assets frequently can consume the allowance. Review the terms before offering the data to other users.
 

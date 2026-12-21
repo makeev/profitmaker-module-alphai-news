@@ -1,16 +1,15 @@
-import { defineModule } from '@profitmaker/module-sdk';
+import { defineModule, defineWidget } from '@profitmaker/module-sdk/v2';
 import { MODULE_ID } from '../shared';
-import { NewsWidget } from './NewsWidget';
+import { mountNews } from './NewsWidget';
+import './style.css';
 
 export default defineModule({
   id: MODULE_ID,
-  widgets: [{
+  widgets: [defineWidget({
     type: MODULE_ID + '.brief',
     title: 'AlphAI News',
-    icon: 'Newspaper',
-    category: 'modules',
     defaultSize: { width: 380, height: 420 },
     showGroupSelector: true,
-    Component: NewsWidget,
-  }],
+    mount: mountNews,
+  })],
 });

@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { parseModuleManifest, TERMINAL_API_VERSION } from '@profitmaker/module-sdk';
+import { parseModuleManifest } from '@profitmaker/module-sdk';
+import { WIDGET_API_VERSION } from '@profitmaker/module-sdk/v2';
 import pkg from '../package.json';
 import { MODULE_ID, newsTicker } from '../src/shared';
 import { createRoutes } from '../src/backend';
@@ -31,7 +32,8 @@ test('the host accepts this network-only manifest', () => {
   const manifest = parseModuleManifest(pkg);
   expect(manifest.id).toBe(MODULE_ID);
   expect(manifest.permissions).toEqual(['network']);
-  expect(Bun.semver.satisfies(TERMINAL_API_VERSION, manifest.minTerminalApi)).toBe(true);
+  expect(Bun.semver.satisfies(WIDGET_API_VERSION, manifest.minTerminalApi)).toBe(true);
+  expect(Bun.semver.satisfies('1.0.0', manifest.minTerminalApi)).toBe(false);
 });
 
 test('maps cash and swap pairs to the base crypto ticker', () => {
